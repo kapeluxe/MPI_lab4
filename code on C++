@@ -1,0 +1,211 @@
+#include <iostream>
+#include <vector>
+#include <string>
+#include <iomanip>
+#include <cmath>
+#include <random>
+#include <limits>
+#include <mpi.h>
+
+#ifdef _WIN32
+#include <Windows.h>
+#endif
+
+// ВАЛІДАЦІЯ ВВОДУ (виконує лише головний процес rank == 0)
+int ReadInt(const std::string& prompt, int minVal, int maxVal) {
+    int value;
+    while (true) {
+        std::cout << prompt;
+        if (std::cin >> value && value >= minVal && value <= maxVal) {
+            std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+            return value;
+        }
+        std::cout << "Помилка вводу! Введіть ціле число в межах ["
+            << minVal << " .. " << maxVal << "].\n";
+        std::cin.clear();
+        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+    }
+}
+
+// ОБЧИСЛЕННЯ ПОЛІНОМА (ДОДАТОК 1, ВАРІАНТ 10)
+// C[i] = -0.0004*A[i]^5 + 0.009*A[i]^4 - 0.07*A[i]^3 + 0.26*A[i]^2 - 0.6*A[i] + 1.7
+inline double EvalPolyVariant10(double a) {
+    double a2 = a * a;
+    double a3 = a2 * a;
+    double a4 = a2 * a2;
+    double a5 = a4 * a;
+    return -0.0004 * a5 + 0.009 * a4 - 0.07 * a3 + 0.26 * a2 - 0.6 * a + 1.7;
+}
+
+// послідовний еталон (виконується на процесі 0)
+double PolySequential(const std::vector<double>& A, const std::vector<double>& B, std::vector<double>& C) {
+    int n = static_cast<int>(A.size());
+    (void)B;
+    double start = MPI_Wtime();
+    for (int i = 0; i < n; ++i) {
+        C[i] = EvalPolyVariant10(A[i]);
+    }
+    double end = MPI_Wtime();
+    return (end - start) * 1000.0;
+}
+
+// паралельна версія MPI (розподіл даних -> обчислення -> збір результатів)
+double PolyMPI(const std::vector<double>& A, std::vector<double>& C_mpi,
+    std::vector<double>& localA, std::vector<double>& localC,
+    const std::vector<int>& counts, const std::vector<int>& displs) {
+    int localN = static_cast<int>(localA.size());
+
+    MPI_Barrier(MPI_COMM_WORLD);
+    double start = MPI_Wtime();
+
+    // 1.розсилаються фрагменти вхідного масиву A з процесу 0 усім процесам
+    MPI_Scatterv(A.data(), counts.data(), displs.data(), MPI_DOUBLE,
+        localA.data(), localN, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
+    // 2.кожен процес обчислює свою частину полінома в ізольованій пам'яті
+    for (int i = 0; i < localN; ++i) {
+        localC[i] = EvalPolyVariant10(localA[i]);
+    }
+
+    // 3.збираються результати назад у масив C_mpi на процесі 0
+    MPI_Gatherv(localC.data(), localN, MPI_DOUBLE,
+        C_mpi.data(), counts.data(), displs.data(), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
+    MPI_Barrier(MPI_COMM_WORLD);
+    double end = MPI_Wtime();
+    return (end - start) * 1000.0;
+}
+
+void RunPolyExperimentMPI(int n, int rank, int size) {
+    // передається розмірність N усім процесам
+    MPI_Bcast(&n, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+    std::vector<double> A, B, C_seq, C_mpi;
+    double tSeq = 0.0;
+
+    if (rank == 0) {
+        std::cout << "\n====================================================================\n";
+        std::cout << " ЗАВДАННЯ 1 (ВАРІАНТ 10, MPI) | РОЗМІР МАСИВІВ N = " << n << "\n";
+        std::cout << "====================================================================\n";
+
+        A.resize(n);
+        B.resize(n);
+        C_seq.resize(n);
+        C_mpi.resize(n);
+
+        // випадковий генератор 
+        std::random_device rd;
+        std::mt19937 gen(rd());
+        std::uniform_real_distribution<double> dist(-10.0, 10.0);
+
+        for (int i = 0; i < n; ++i) {
+            A[i] = dist(gen);
+            B[i] = dist(gen);
+        }
+
+        // прогрів кешу та замір послідовної версії
+        PolySequential(A, B, C_seq);
+        tSeq = PolySequential(A, B, C_seq);
+    }
+
+    // розрахунок розмірів порцій для кожного процесу (працює для будь-якого N)
+    std::vector<int> counts(size), displs(size);
+    int base = n / size;
+    int rem = n % size;
+    int offset = 0;
+    for (int p = 0; p < size; ++p) {
+        counts[p] = base + (p < rem ? 1 : 0);
+        displs[p] = offset;
+        offset += counts[p];
+    }
+
+    int localN = counts[rank];
+    std::vector<double> localA(localN), localC(localN);
+
+    // прогрів комунікаційних буферів MPI та замір паралельної версії
+    PolyMPI(A, C_mpi, localA, localC, counts, displs);
+    double tMpi = PolyMPI(A, C_mpi, localA, localC, counts, displs);
+
+    if (rank == 0) {
+        bool ok = true;
+        for (int i = 0; i < n; ++i) {
+            if (std::fabs(C_seq[i] - C_mpi[i]) > 1e-12) {
+                ok = false;
+                break;
+            }
+        }
+
+        double speedup = (tMpi > 0.0) ? (tSeq / tMpi) : 0.0;
+
+        std::cout << std::fixed << std::setprecision(4);
+        std::cout << std::left << std::setw(30) << "Режим виконання"
+            << std::setw(16) << "Час (мс)"
+            << std::setw(16) << "Прискорення"
+            << "Коректність\n";
+        std::cout << "--------------------------------------------------------------------\n";
+        std::cout << std::left << std::setw(30) << "Послідовний (1 процес)"
+            << std::setw(16) << tSeq
+            << std::setw(16) << "1.00x"
+            << "Базовий\n";
+        std::cout << std::left << std::setw(30) << ("Паралельний MPI (" + std::to_string(size) + " проц.)")
+            << std::setw(16) << tMpi
+            << std::setw(16) << (std::to_string(speedup).substr(0, 4) + "x")
+            << (ok ? "OK" : "ПОМИЛКА") << "\n";
+
+        std::cout << "\nВхідні значення:     A[0] = " << A[0]
+            << ", A[1] = " << A[1] << ", A[2] = " << A[2] << "\n";
+        std::cout << "Контрольні значення: C[0] = " << C_seq[0]
+            << ", C[1] = " << C_seq[1] << ", C[2] = " << C_seq[2] << "\n";
+    }
+}
+
+int main(int argc, char** argv) {
+    MPI_Init(&argc, &argv);
+
+    int rank = 0, size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+#ifdef _WIN32
+    if (rank == 0) {
+        SetConsoleCP(1251);
+        SetConsoleOutputCP(1251);
+    }
+#endif
+
+    while (true) {
+        int choice = 0;
+        if (rank == 0) {
+            std::cout << "\n====================================================================\n";
+            std::cout << "  ЛАБОРАТОРНА РОБОТА №4: ПАРАЛЕЛІЗАЦІЯ ОБЧИСЛЕНЬ З MPI (C++)\n";
+            std::cout << "  Варіант 10 | Кількість MPI-процесів: " << size << "\n";
+            std::cout << "====================================================================\n";
+            std::cout << "1. Ввести розмірність N вручну (10 000 - 1 000 000)\n";
+            std::cout << "2. Провести серію замірів для звіту (N = 10 000, 100 000, 1 000 000)\n";
+            std::cout << "0. Вихід\n";
+            std::cout << "--------------------------------------------------------------------\n";
+            choice = ReadInt("Ваш вибір: ", 0, 2);
+        }
+
+        // синхронізується вибір меню між усіма процесами
+        MPI_Bcast(&choice, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+        if (choice == 0) break;
+
+        if (choice == 1) {
+            int n = 0;
+            if (rank == 0) {
+                n = ReadInt("Введіть N (10000 - 1000000): ", 10000, 1000000);
+            }
+            RunPolyExperimentMPI(n, rank, size);
+        }
+        else {
+            RunPolyExperimentMPI(10000, rank, size);
+            RunPolyExperimentMPI(100000, rank, size);
+            RunPolyExperimentMPI(1000000, rank, size);
+        }
+    }
+
+    MPI_Finalize();
+    return 0;
+}
