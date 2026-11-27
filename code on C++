@@ -30,14 +30,25 @@ int ReadInt(const std::string& prompt, int minVal, int maxVal) {
 // ОБЧИСЛЕННЯ ПОЛІНОМА (ДОДАТОК 1, ВАРІАНТ 10)
 // C[i] = -0.0004*A[i]^5 + 0.009*A[i]^4 - 0.07*A[i]^3 + 0.26*A[i]^2 - 0.6*A[i] + 1.7
 inline double EvalPolyVariant10(double a) {
+    // 1.швидкий варіант
     double a2 = a * a;
     double a3 = a2 * a;
     double a4 = a2 * a2;
     double a5 = a4 * a;
     return -0.0004 * a5 + 0.009 * a4 - 0.07 * a3 + 0.26 * a2 - 0.6 * a + 1.7;
+
+    // 2.повільний варіант
+    /*
+    return -0.0004 * std::pow(a, 5)
+         + 0.009  * std::pow(a, 4)
+         - 0.07   * std::pow(a, 3)
+         + 0.26   * std::pow(a, 2)
+         - 0.6    * a
+         + 1.7;
+    */
 }
 
-// послідовний еталон (виконується на процесі 0)
+//послідовний еталон (виконується на процесі 0)
 double PolySequential(const std::vector<double>& A, const std::vector<double>& B, std::vector<double>& C) {
     int n = static_cast<int>(A.size());
     (void)B;
@@ -49,7 +60,7 @@ double PolySequential(const std::vector<double>& A, const std::vector<double>& B
     return (end - start) * 1000.0;
 }
 
-// паралельна версія MPI (розподіл даних -> обчислення -> збір результатів)
+//паралельна версія MPI (розподіл даних -> обчислення -> збір результатів)
 double PolyMPI(const std::vector<double>& A, std::vector<double>& C_mpi,
     std::vector<double>& localA, std::vector<double>& localC,
     const std::vector<int>& counts, const std::vector<int>& displs) {
@@ -77,7 +88,6 @@ double PolyMPI(const std::vector<double>& A, std::vector<double>& C_mpi,
 }
 
 void RunPolyExperimentMPI(int n, int rank, int size) {
-    // передається розмірність N усім процесам
     MPI_Bcast(&n, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
     std::vector<double> A, B, C_seq, C_mpi;
@@ -93,7 +103,7 @@ void RunPolyExperimentMPI(int n, int rank, int size) {
         C_seq.resize(n);
         C_mpi.resize(n);
 
-        // випадковий генератор 
+        // випадковий генератор
         std::random_device rd;
         std::mt19937 gen(rd());
         std::uniform_real_distribution<double> dist(-10.0, 10.0);
@@ -108,7 +118,6 @@ void RunPolyExperimentMPI(int n, int rank, int size) {
         tSeq = PolySequential(A, B, C_seq);
     }
 
-    // розрахунок розмірів порцій для кожного процесу (працює для будь-якого N)
     std::vector<int> counts(size), displs(size);
     int base = n / size;
     int rem = n % size;
@@ -187,7 +196,6 @@ int main(int argc, char** argv) {
             choice = ReadInt("Ваш вибір: ", 0, 2);
         }
 
-        // синхронізується вибір меню між усіма процесами
         MPI_Bcast(&choice, 1, MPI_INT, 0, MPI_COMM_WORLD);
 
         if (choice == 0) break;
